@@ -1,0 +1,98 @@
+# pi-subagent
+
+Observable, cross-platform Pi subagents with zero external dependencies.
+
+Each subagent runs in its own Pi process and context, can communicate back to the parent session, and can be watched or steered live from `/subagent`.
+
+## Install
+
+```bash
+pi install npm:@jalaxy33/pi-subagent
+```
+
+Or from GitHub:
+
+```bash
+pi install git:github.com/jalaxy33/pi-subagent
+```
+
+Requires Pi and Node.js 22.19 or newer. Then run `/reload`.
+
+## Commands
+
+| Command | Action |
+|---|---|
+| `/subagent` | open the live subagent console (works while Pi is waiting on a subagent) |
+| `/subagent <prompt>` | delegate a task to a subagent |
+
+## Keys
+
+Inside `/subagent`:
+
+| Key | Action | Config key |
+|---|---|---|
+| `Alt+H` / `Ctrl+P` · `Alt+L` / `Ctrl+N` | switch subagent tabs | `prevTab`, `nextTab` |
+| `Ctrl+X` | close console; subagents keep running | `close` |
+| `Esc` | abort busy subagent, or close when idle | `abort` |
+| `Ctrl+K` | stop and archive subagent (with confirmation) | `stop` |
+
+Standard Pi editor and display shortcuts work as usual: `Enter` sends or steers, `Alt+Enter` (`Ctrl+Q` on Windows/WSL) queues a follow-up, `Alt+Up` (`Alt+Q`) restores queued messages, `Ctrl+C` clears input, `Ctrl+O` / `Ctrl+T` or left-click expands tools and thinking, and `PgUp` / `PgDn` or mouse wheel scrolls.
+
+## From the agent
+
+```text
+subagent({ action: "spawn", prompt, name?, files?, provider?, model?, thinking?, cwd?, tools?, waitMode?, autoStop? })
+subagent({ action: "list" })
+subagent({ action: "status", handle })
+subagent({ action: "wait", handle, timeoutSeconds? })
+subagent({ action: "send", handle, message, followUp?, waitMode? })
+subagent({ action: "rename", handle, name })
+subagent({ action: "stop", handle })            // or { action: "stop", all: true, idleOnly?: true }
+```
+
+Managed subagents inherit your provider, model, thinking level, working directory, and default tools, cannot spawn nested subagents, and receive `message_parent({ message })` to message the parent session asynchronously.
+
+## Configuration
+
+| File | Scope |
+|---|---|
+| `~/.pi/agent/subagent.json` | all projects |
+| `<project>/.pi/subagent.json` | one project |
+
+`PI_SUBAGENT_EXPOSURE` overrides `exposure`. Run `/reload` after editing.
+
+```json
+{
+  "exposure": "direct",
+  "defaultWaitMode": "block",
+  "defaultTimeoutSeconds": 600,
+  "maxIdleTurns": 2,
+  "confirmMode": "confirmOnParent",
+  "keybindings": {
+    "prevTab": ["alt+h", "ctrl+p"],
+    "nextTab": ["alt+l", "ctrl+n"],
+    "close": "ctrl+x",
+    "abort": "escape",
+    "stop": "ctrl+k"
+  }
+}
+```
+
+### Shipped defaults
+
+| Key | Default | Values |
+|---|---|---|
+| `exposure` | `"direct"` | `"direct"`, `"codemode"`, `"deferred"` |
+| `defaultWaitMode` | `"block"` | `"block"` (wait in call), `"notify"` (return handle, send summary card on completion) |
+| `defaultTimeoutSeconds` | `600` | positive integer (seconds) |
+| `maxIdleTurns` | `2` | non-negative integer (`0` disables auto-archiving) |
+| `confirmMode` | `"confirmOnParent"` | `"confirmOnParent"`, `"console"`, `"alwaysReject"` |
+| `keybindings` | table above | key string or `string[]` per action (`close` cannot be empty) |
+
+## More
+
+- [Design and working rules](docs/principles.md) | [中文版](docs/principles.zh.md)
+
+## License
+
+MIT

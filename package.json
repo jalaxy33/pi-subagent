@@ -1,0 +1,61 @@
+{
+  "name": "@jalaxy33/pi-subagent",
+  "version": "0.1.0",
+  "description": "Cross-platform observable Pi subagents backed by Pi RPC mode and an in-TUI console.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "subagent",
+    "rpc"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jalaxy33/pi-subagent.git"
+  },
+  "homepage": "https://github.com/jalaxy33/pi-subagent",
+  "bugs": {
+    "url": "https://github.com/jalaxy33/pi-subagent/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "files": [
+    "index.ts",
+    "src",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test --test-concurrency=1 \"test/*.test.ts\"",
+    "prepublishOnly": "npm run typecheck && npm test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.9.1",
+    "@earendil-works/pi-tui": "1.9.1",
+    "@types/node": "^22.19.0",
+    "typebox": "^1.3.27",
+    "typescript": "^5.7.0"
+  }
+}
