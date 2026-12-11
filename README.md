@@ -100,7 +100,7 @@ Managed subagents inherit your provider, model, thinking level, working director
 
 ## More
 
-- [Design and working rules](docs/principles.md) | [中文版](docs/principles.zh.md)
+- [Design and working rules](docs/principles.md)
 
 ## License
 
