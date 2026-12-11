@@ -4,6 +4,15 @@ Observable, cross-platform Pi subagents with zero external dependencies.
 
 Each subagent runs in its own Pi process and context, can communicate back to the parent session, and can be watched or steered live from `/subagent`.
 
+## Highlights
+
+- **Zero external dependencies** — Runs on Pi's native RPC mode and Node.js built-ins; works across Windows, macOS, Linux, and SSH without `tmux`.
+- **Live, non-blocking console** — Open `/subagent` anytime (even mid-wait) to watch native Pi message/tool rendering, steer, queue or edit follow-ups, abort, and switch tabs without interrupting running children.
+- **Safe, flexible prompt handling (`confirmMode`)** — Handles any child extension's blocking UI prompts (including permission gates) via `confirmOnParent` (inspect in `/subagent` or reject directly without accidental approvals), `console` (non-intrusive badge), or `alwaysReject`.
+- **Isolated peers with bidirectional messaging** — Separate OS processes and contexts with full normal Pi capabilities (no nested spawns), plus `message_parent` so subagents can report back asynchronously even under read-only tool allowlists.
+- **Clean lifecycle & traceable archives** — Survives `/reload`, lazily restores suspended runs on demand (zero idle processes on resume), auto-archives unused runs after `maxIdleTurns`, and keeps read-only logs on disk until the parent session is deleted (0 LLM context overhead).
+- **Low prompt overhead, zero global hotkeys** — Supports `direct` / `codemode` / `deferred` exposure, `block` / `notify` wait modes with 1-line collapsible result cards, and never registers global shortcuts.
+
 ## Install
 
 ```bash
