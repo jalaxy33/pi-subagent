@@ -1,13 +1,16 @@
 {
   "name": "@jalaxy33/pi-subagent",
   "version": "0.1.2",
-  "description": "Cross-platform observable Pi subagents backed by Pi RPC mode and an in-TUI console.",
+  "description": "Cross-platform Pi subagents you can watch and steer live, backed by Pi RPC mode and an in-TUI console.",
   "keywords": [
     "pi-package",
     "pi-extension",
     "pi",
     "subagent",
-    "rpc"
+    "subagents",
+    "interactive",
+    "rpc",
+    "codemode"
   ],
   "repository": {
     "type": "git",
