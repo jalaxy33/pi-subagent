@@ -1,6 +1,6 @@
 # pi-subagent
 
-Live, steerable cross-platform Pi subagents with zero external dependencies.
+Live, interactive cross-platform Pi subagents with zero external dependencies.
 
 Each subagent runs in its own Pi process and context, can communicate back to the parent session, and can be watched or steered live from `/subagent`.
 

@@ -153,7 +153,7 @@ function createSubagentTool(config: SubagentConfig) {
 		name: "subagent",
 		exposure: config.exposure,
 		label: "Subagent",
-		description: `Manage live, steerable Pi subagents. Each subagent runs in its own isolated Pi process with its own context, so it can investigate or implement work without crowding this conversation.
+		description: `Manage live, interactive Pi subagents. Each subagent runs in its own isolated Pi process with its own context, so it can investigate or implement work without crowding this conversation.
 
 Actions:
 - spawn: start a subagent. Configured defaultWaitMode is "${config.defaultWaitMode}" — omit waitMode to follow the user's preference ("block" waits and returns handle + final response; "notify" returns handle immediately and sends an async completion card when done). Pass autoStop: true for one-shot tasks.
@@ -165,7 +165,7 @@ Actions:
 - stop: terminate the subagent (archiving its read-only log for persistent sessions, or removing it for ephemeral sessions); supports all: true and idleOnly: true.
 
 Subagents inherit provider, model, thinking, cwd, default tools, and resources (omit unless overriding), persist across turns until stopped (unless autoStop: true), and cannot spawn nested subagents.`,
-		promptSnippet: "spawn and manage live, steerable Pi subagents in isolated processes",
+		promptSnippet: "spawn and manage live, interactive Pi subagents in isolated processes",
 		promptGuidelines: [
 			`Use the subagent tool for independent reviews, investigations, and delegated implementation instead of doing everything in one context. Omit waitMode to respect the user's configured default ("${config.defaultWaitMode}"). Pass autoStop: true for one-shot tasks or stop subagents you no longer need.`,
 		],
