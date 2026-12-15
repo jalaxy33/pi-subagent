@@ -5,8 +5,8 @@ import {
 	describeSubagentConfig,
 	readSubagentConfig,
 	reconcileActiveTools,
+	type RunMode,
 	type SubagentConfig,
-	type WaitMode,
 } from "./src/config.ts";
 import { openSubagentConsole, type ConsoleController } from "./src/console.ts";
 import {
@@ -27,9 +27,17 @@ const SUBAGENT_LIFECYCLE_ENTRY_TYPE = "subagent-lifecycle";
 type SubagentLifecycleEntry = StoppedRunRecord;
 
 function buildSubagentParameters(config: SubagentConfig) {
-	return Type.Object({
-		action: Type.Union(
-			[
+	const isBackground = config.defaultRunMode === "background";
+	const actionLiterals = isBackground
+		? [
+				Type.Literal("spawn"),
+				Type.Literal("list"),
+				Type.Literal("status"),
+				Type.Literal("send"),
+				Type.Literal("rename"),
+				Type.Literal("stop"),
+			]
+		: [
 				Type.Literal("spawn"),
 				Type.Literal("list"),
 				Type.Literal("status"),
@@ -37,9 +45,15 @@ function buildSubagentParameters(config: SubagentConfig) {
 				Type.Literal("send"),
 				Type.Literal("rename"),
 				Type.Literal("stop"),
-			],
-			{ description: "Command to run" },
-		),
+			];
+	const actionSchema = Type.Union(actionLiterals, {
+		description: isBackground
+			? "Command to run (spawn/send run asynchronously in background; completion arrives automatically when done)"
+			: "Command to run (spawn/send run in foreground and return the final response)",
+	});
+
+	return Type.Object({
+		action: actionSchema,
 		handle: Type.Optional(
 			Type.String({
 				description: "Subagent handle from spawn. Required for every action except spawn, list, and stop with all: true.",
@@ -71,11 +85,6 @@ function buildSubagentParameters(config: SubagentConfig) {
 		noContextFiles: Type.Optional(
 			Type.Boolean({ description: "spawn: ignore repository instruction files in the child." }),
 		),
-		waitMode: Type.Optional(
-			Type.Union([Type.Literal("block"), Type.Literal("notify")], {
-				description: `spawn/send: omit to follow the user's configured defaultWaitMode ("${config.defaultWaitMode}"). "block" waits inside the call and returns handle + final response; "notify" returns handle immediately and delivers a completion message asynchronously (interactive/RPC parents only). Set explicitly only when deliberately overriding the configured default.`,
-			}),
-		),
 		autoStop: Type.Optional(
 			Type.Boolean({
 				description:
@@ -88,7 +97,9 @@ function buildSubagentParameters(config: SubagentConfig) {
 		),
 		timeoutSeconds: Type.Optional(
 			Type.Number({
-				description: `spawn/send (when waitMode is "block") and wait: timeout in seconds. Defaults to configured defaultTimeoutSeconds (${config.defaultTimeoutSeconds}).`,
+				description: isBackground
+					? `spawn/send: max turn duration in seconds before the subagent's turn is automatically aborted. Defaults to configured defaultTimeoutSeconds (${config.defaultTimeoutSeconds}).`
+					: `spawn/send: max turn duration in seconds before the subagent's turn is automatically aborted; wait: max seconds to wait. Defaults to configured defaultTimeoutSeconds (${config.defaultTimeoutSeconds}).`,
 			}),
 		),
 		all: Type.Optional(
@@ -104,7 +115,9 @@ function buildSubagentParameters(config: SubagentConfig) {
 	});
 }
 
-type SubagentToolParams = Static<ReturnType<typeof buildSubagentParameters>>;
+type SubagentToolParams = Omit<Static<ReturnType<typeof buildSubagentParameters>>, "action"> & {
+	action: "spawn" | "list" | "status" | "wait" | "send" | "rename" | "stop";
+};
 
 function parentContextFrom(ctx: ExtensionContext): ParentSessionContext {
 	return {
@@ -132,42 +145,52 @@ function validateTimeoutSeconds(timeoutSeconds: number | undefined, defaultTimeo
 	return resolved;
 }
 
-function resolveEffectiveWaitMode(
-	explicit: WaitMode | undefined,
-	defaultMode: WaitMode,
+function resolveEffectiveRunMode(
+	defaultMode: RunMode,
 	parentMode: ExtensionContext["mode"],
-): WaitMode {
+): RunMode {
 	const isOneShotParent = parentMode === "print" || parentMode === "json";
-	if (explicit === "notify" && isOneShotParent) {
-		throw new Error('waitMode="notify" requires an interactive TUI or RPC parent session; use waitMode="block" in print/json mode');
-	}
-	const resolved = explicit ?? defaultMode;
 	// Rule 7: enforce at runtime rather than relying on a prompt warning in one-shot modes.
-	return isOneShotParent ? "block" : resolved;
+	return isOneShotParent ? "foreground" : defaultMode;
 }
 
-function createSubagentTool(config: SubagentConfig) {
+export function createSubagentTool(config: SubagentConfig) {
 	const registry = getSubagentRegistry();
 	const parameters = buildSubagentParameters(config);
+	const isBackgroundDefault = config.defaultRunMode === "background";
+	const summaryLine = isBackgroundDefault
+		? "Manage live, interactive Pi subagents (interactive sessions run in background: spawn/send return immediately and deliver completion asynchronously; print/json runs block)."
+		: "Manage live, interactive Pi subagents (runs execute in foreground: spawn/send wait and return the final response).";
+	const actionLines = [
+		isBackgroundDefault
+			? `- spawn: start a subagent in background (returns handle immediately and delivers completion card asynchronously; print/json runs block). Each turn is automatically aborted after timeoutSeconds (default ${config.defaultTimeoutSeconds}s). Pass autoStop: true for one-shot tasks.`
+			: `- spawn: start a subagent in foreground (waits inside the call and returns handle + final response). Each turn is automatically aborted after timeoutSeconds (default ${config.defaultTimeoutSeconds}s). Pass autoStop: true for one-shot tasks.`,
+		"- list: show the subagents spawned by this session with their state.",
+		"- status: show one subagent's state.",
+		...(isBackgroundDefault
+			? []
+			: ["- wait: block until a running subagent finishes its turn and return its final message (e.g. after cancelling a foreground wait)."]),
+		`- send: prompt an idle subagent, steer a busy one, or queue a follow-up with followUp; runs in ${config.defaultRunMode} and refreshes the turn timeout (default ${config.defaultTimeoutSeconds}s).`,
+		"- rename: change the display name.",
+		"- stop: terminate the subagent (archiving its read-only log for persistent sessions, or removing it for ephemeral sessions); supports all: true and idleOnly: true.",
+	];
+	const description = `${summaryLine} Each subagent runs in its own isolated Pi process with its own context, so it can investigate or implement work without crowding this conversation.
+
+Actions:
+${actionLines.join("\n")}
+
+Subagents inherit provider, model, thinking, cwd, default tools, and resources (omit unless overriding), persist across turns until stopped (unless autoStop: true), and cannot spawn nested subagents.`;
+
 	return defineTool({
 		name: "subagent",
 		exposure: config.exposure,
 		label: "Subagent",
-		description: `Manage live, interactive Pi subagents. Each subagent runs in its own isolated Pi process with its own context, so it can investigate or implement work without crowding this conversation.
-
-Actions:
-- spawn: start a subagent. Configured defaultWaitMode is "${config.defaultWaitMode}" — omit waitMode to follow the user's preference ("block" waits and returns handle + final response; "notify" returns handle immediately and sends an async completion card when done). Pass autoStop: true for one-shot tasks.
-- list: show the subagents spawned by this session with their state.
-- status: show one subagent's state.
-- wait: block until a running subagent finishes its turn and return its final message (useful after a timeout/cancel or for a notify run).
-- send: prompt an idle subagent, steer a busy one, or queue a follow-up with followUp; omits waitMode to follow defaultWaitMode ("${config.defaultWaitMode}").
-- rename: change the display name.
-- stop: terminate the subagent (archiving its read-only log for persistent sessions, or removing it for ephemeral sessions); supports all: true and idleOnly: true.
-
-Subagents inherit provider, model, thinking, cwd, default tools, and resources (omit unless overriding), persist across turns until stopped (unless autoStop: true), and cannot spawn nested subagents.`,
+		description,
 		promptSnippet: "spawn and manage live, interactive Pi subagents in isolated processes",
 		promptGuidelines: [
-			`Use the subagent tool for independent reviews, investigations, and delegated implementation instead of doing everything in one context. Omit waitMode to respect the user's configured default ("${config.defaultWaitMode}"). Pass autoStop: true for one-shot tasks or stop subagents you no longer need.`,
+			isBackgroundDefault
+				? `Use the subagent tool for independent reviews, investigations, and delegated implementation instead of doing everything in one context. Runs start in background — end your turn after spawning/sending so completion arrives asynchronously. Pass autoStop: true for one-shot tasks or stop subagents you no longer need.`
+				: `Use the subagent tool for independent reviews, investigations, and delegated implementation instead of doing everything in one context. Runs execute in foreground by default. Pass autoStop: true for one-shot tasks or stop subagents you no longer need.`,
 		],
 		parameters,
 		async execute(_toolCallId, params: SubagentToolParams, signal, onUpdate, ctx) {
@@ -175,21 +198,22 @@ Subagents inherit provider, model, thinking, cwd, default tools, and resources (
 			try {
 				switch (params.action) {
 					case "spawn": {
-						const waitMode = resolveEffectiveWaitMode(params.waitMode, config.defaultWaitMode, ctx.mode);
+						const runMode = resolveEffectiveRunMode(config.defaultRunMode, ctx.mode);
 						const timeoutSeconds = validateTimeoutSeconds(params.timeoutSeconds, config.defaultTimeoutSeconds);
 						const autoStop = Boolean(params.autoStop);
 
 						const { run, autoStopped } = await registry.spawn(
-							{ ...params, waitMode, autoStop },
+							{ ...params, runMode, autoStop, timeoutSeconds },
 							parent,
 						);
 
-						if (waitMode === "notify") {
+						if (runMode === "background") {
+							const meta = autoStop
+								? `turn timeout: ${timeoutSeconds}s, auto-stop enabled`
+								: `turn timeout: ${timeoutSeconds}s`;
 							const suffix = autoStopped
 								? "\nAuto-stopped after handling prompt.\n"
-								: autoStop
-									? "\nNotify on completion (auto-stop enabled).\nInspect: /subagent\n"
-									: "\nNotify on completion.\nInspect: /subagent\n";
+								: `\nRunning in background (${meta}) — result will be delivered automatically when done; end your turn now.\nInspect: /subagent\n`;
 							return {
 								content: [
 									{
@@ -202,7 +226,8 @@ Subagents inherit provider, model, thinking, cwd, default tools, and resources (
 							};
 						}
 
-						// waitMode === "block": report handle immediately, then await completion.
+						// runMode === "foreground": report handle immediately, then await turn settlement
+						// (the per-turn timeout lives on SubagentRun so there is no competing wait timer).
 						onUpdate?.({
 							content: [{ type: "text" as const, text: `Spawned ${run.displayName} (running...)\nInspect: /subagent\n` }],
 							details: { action: params.action, handle: run.handle, ok: true },
@@ -210,13 +235,14 @@ Subagents inherit provider, model, thinking, cwd, default tools, and resources (
 
 						let waitRes: { ok: boolean; output: string };
 						try {
-							waitRes = await run.wait(timeoutSeconds, signal);
+							waitRes = await run.wait(undefined, signal);
 						} catch (waitErr) {
-							// Timeout or AbortSignal cancel: keep the running child alive and return its handle.
+							// Parent AbortSignal cancel or unexpected exit: keep a still-alive child running (bounded by its turn timer).
 							const errMsg = waitErr instanceof Error ? waitErr.message : String(waitErr);
 							const stillAlive = run.rpc?.isAlive;
+							const actions = config.defaultRunMode === "foreground" ? "wait/stop" : "stop";
 							const hint = stillAlive
-								? `Subagent ${run.displayName} is still running in the background; inspect with /subagent or use wait/stop with handle ${run.handle}.`
+								? `Subagent ${run.displayName} is still running; inspect with /subagent or use ${actions} with handle ${run.handle}.`
 								: `Subagent ${run.displayName} is no longer running (handle ${run.handle}).`;
 							return {
 								content: [{ type: "text" as const, text: `${errMsg}\n${hint}\n` }],
@@ -282,19 +308,23 @@ Subagents inherit provider, model, thinking, cwd, default tools, and resources (
 					}
 					case "send": {
 						if (!params.handle || !params.message) throw new Error("send requires handle and message");
-						const waitMode = resolveEffectiveWaitMode(params.waitMode, config.defaultWaitMode, ctx.mode);
+						const runMode = resolveEffectiveRunMode(config.defaultRunMode, ctx.mode);
 						const timeoutSeconds = validateTimeoutSeconds(params.timeoutSeconds, config.defaultTimeoutSeconds);
 						const run = registry.get(parent.sessionId, params.handle);
 
-						// Disarm any prior notify/autoStop hook when switching into blocking wait.
+						// Disarm any prior notify/autoStop hook when switching into foreground wait.
 						const { verb, handled } = await run.prompt(params.message, {
 							followUp: params.followUp,
-							notifyOnSettle: waitMode === "notify",
-							...(waitMode === "block" ? { autoStop: false } : {}),
+							notifyOnSettle: runMode === "background",
+							...(runMode === "foreground" ? { autoStop: false } : {}),
+							timeoutSeconds,
 						});
 
-						if (waitMode === "notify" || handled) {
-							const suffix = waitMode === "notify" && !handled ? " (notify on completion)" : "";
+						if (runMode === "background" || handled) {
+							const suffix =
+								runMode === "background" && !handled
+									? ` [background, turn timeout: ${timeoutSeconds}s — result will be delivered automatically when done; end your turn now]`
+									: "";
 							return {
 								content: [{ type: "text" as const, text: `${verb} ${run.displayName}${suffix}\n` }],
 								details: { action: params.action, handle: run.handle, ok: true },
@@ -308,7 +338,7 @@ Subagents inherit provider, model, thinking, cwd, default tools, and resources (
 						});
 
 						try {
-							const waitRes = await run.wait(timeoutSeconds, signal);
+							const waitRes = await run.wait(undefined, signal);
 							return {
 								content: [{ type: "text" as const, text: waitRes.output }],
 								details: { action: params.action, handle: run.handle, ok: waitRes.ok },
@@ -316,8 +346,9 @@ Subagents inherit provider, model, thinking, cwd, default tools, and resources (
 							};
 						} catch (waitErr) {
 							const errMsg = waitErr instanceof Error ? waitErr.message : String(waitErr);
+							const actions = config.defaultRunMode === "foreground" ? "wait/stop" : "stop";
 							const hint = run.rpc?.isAlive
-								? `Subagent ${run.displayName} is still running; inspect with /subagent or use wait/stop with handle ${run.handle}.`
+								? `Subagent ${run.displayName} is still running; inspect with /subagent or use ${actions} with handle ${run.handle}.`
 								: `Subagent ${run.displayName} is no longer running (handle ${run.handle}).`;
 							return {
 								content: [{ type: "text" as const, text: `${errMsg}\n${hint}\n` }],
@@ -327,6 +358,11 @@ Subagents inherit provider, model, thinking, cwd, default tools, and resources (
 						}
 					}
 					case "wait": {
+						if (resolveEffectiveRunMode(config.defaultRunMode, ctx.mode) === "background") {
+							throw new Error(
+								"wait is unavailable in background mode; results are delivered automatically when the subagent finishes (end your turn instead)",
+							);
+						}
 						if (!params.handle) throw new Error("wait requires a handle");
 						const timeoutSeconds = validateTimeoutSeconds(params.timeoutSeconds, config.defaultTimeoutSeconds);
 						const run = registry.get(parent.sessionId, params.handle);
@@ -849,6 +885,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			sessionId,
 			parentCwd: ctx.cwd,
 			keybindings: subagentConfig.keybindings,
+			defaultTimeoutSeconds: subagentConfig.defaultTimeoutSeconds,
 			initialHandle,
 			onOpened: (controller) => {
 				consoleOpening = false;

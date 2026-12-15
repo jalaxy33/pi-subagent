@@ -55,6 +55,7 @@ export interface OpenConsoleOptions {
 	sessionId: string;
 	parentCwd: string;
 	keybindings: ConsoleKeybindings;
+	defaultTimeoutSeconds: number;
 	initialHandle?: string;
 	onOpened?: (controller: ConsoleController) => void;
 	onClosed?: () => void;
@@ -254,6 +255,7 @@ class SubagentConsoleComponent implements Component, Focusable {
 	private readonly theme: Theme;
 	private readonly keybindings: KeybindingsManager;
 	private readonly consoleKeys: ConsoleKeybindings;
+	private readonly defaultTimeoutSeconds: number;
 	private readonly registry: SubagentRegistry;
 	private readonly sessionId: string;
 	private readonly parentCwd: string;
@@ -266,6 +268,7 @@ class SubagentConsoleComponent implements Component, Focusable {
 		theme: Theme;
 		keybindings: KeybindingsManager;
 		consoleKeys: ConsoleKeybindings;
+		defaultTimeoutSeconds: number;
 		registry: SubagentRegistry;
 		sessionId: string;
 		parentCwd: string;
@@ -280,6 +283,7 @@ class SubagentConsoleComponent implements Component, Focusable {
 		this.theme = args.theme;
 		this.keybindings = args.keybindings;
 		this.consoleKeys = args.consoleKeys;
+		this.defaultTimeoutSeconds = args.defaultTimeoutSeconds;
 		this.registry = args.registry;
 		this.sessionId = args.sessionId;
 		this.parentCwd = args.parentCwd;
@@ -510,7 +514,7 @@ class SubagentConsoleComponent implements Component, Focusable {
 		this.statusFlash = run.state === "suspended" ? `Resuming ${run.displayName}...` : "";
 		this.tui.requestRender();
 		void run
-			.prompt(text, { followUp })
+			.prompt(text, { followUp, timeoutSeconds: this.defaultTimeoutSeconds })
 			.then(({ verb }) => {
 				if (this.disposed) return;
 				this.statusFlash = `${verb} ${run.displayName}`;
@@ -1211,6 +1215,7 @@ export async function openSubagentConsole(options: OpenConsoleOptions): Promise<
 					theme,
 					keybindings,
 					consoleKeys: options.keybindings,
+					defaultTimeoutSeconds: options.defaultTimeoutSeconds,
 					registry: options.registry,
 					sessionId: options.sessionId,
 					parentCwd: options.parentCwd,

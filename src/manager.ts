@@ -7,7 +7,7 @@ import type {
 	RpcExtensionUIResponse,
 	RpcSessionState,
 } from "@earendil-works/pi-coding-agent";
-import type { ConfirmMode, WaitMode } from "./config.ts";
+import type { ConfirmMode, RunMode } from "./config.ts";
 import { buildInitialPrompt, preparePromptFiles } from "./files.ts";
 import { RpcProcess, type LaunchSpec } from "./rpc.ts";
 import {
@@ -36,6 +36,7 @@ const MAX_TOOL_OUTPUT_CHARS = 8_000;
 const MAX_NOTIFICATION_BYTES = 50 * 1024;
 const SHUTDOWN_BUDGET_MS = 1_400;
 const STARTUP_HANDSHAKE_MS = 20_000;
+const TURN_TIMEOUT_ABORT_GRACE_MS = 5_000;
 export const PARENT_MESSAGE_CUSTOM_TYPE = "subagent-parent-message";
 export const MAX_PARENT_MESSAGES_PER_TURN = 3;
 
@@ -131,8 +132,9 @@ export interface SpawnParams {
 	noSkills?: boolean;
 	noPromptTemplates?: boolean;
 	noContextFiles?: boolean;
-	waitMode?: WaitMode;
+	runMode?: RunMode;
 	autoStop?: boolean;
+	timeoutSeconds?: number;
 }
 
 export interface SessionUiBridge {
@@ -345,6 +347,10 @@ export class SubagentRun {
 	private turnParentMessages: string[] = [];
 	private turnParentMessageCount = 0;
 	private lastParentMessageText?: string;
+	private turnTimer?: ReturnType<typeof setTimeout>;
+	private turnAbortGraceTimer?: ReturnType<typeof setTimeout>;
+	private turnTimedOutSeconds?: number;
+	turnTimeoutAbortGraceMs = TURN_TIMEOUT_ABORT_GRACE_MS;
 	private launchPromise?: Promise<void>;
 	resolveLaunchOverride?: (rpcArgs: readonly string[]) => LaunchSpec;
 
@@ -423,14 +429,65 @@ export class SubagentRun {
 		}
 	}
 
-	private clearPendingUiRequests(): void {
+	private clearPendingUiRequests(options: { sendCancel?: boolean } = {}): void {
 		if (this.pendingUiRequests.length === 0) return;
 		const cleared = this.pendingUiRequests.splice(0, this.pendingUiRequests.length);
 		const bridge = this.registry.getBridge(this.parentSessionId);
 		for (const item of cleared) {
 			if (item.timer) clearTimeout(item.timer);
+			if (options.sendCancel) {
+				this.rpc?.sendUiResponse({ type: "extension_ui_response", id: item.request.id, cancelled: true });
+			}
 			bridge?.onBlockingUiRequestRemoved?.(this, item.request.id);
 		}
+	}
+
+	private clearTurnTimers(): void {
+		if (this.turnTimer) {
+			clearTimeout(this.turnTimer);
+			this.turnTimer = undefined;
+		}
+		if (this.turnAbortGraceTimer) {
+			clearTimeout(this.turnAbortGraceTimer);
+			this.turnAbortGraceTimer = undefined;
+		}
+	}
+
+	private armTurnTimeout(timeoutSeconds: number): void {
+		this.clearTurnTimers();
+		this.turnTimer = setTimeout(() => {
+			this.turnTimer = undefined;
+			void this.handleTurnTimeout(timeoutSeconds);
+		}, timeoutSeconds * 1000);
+		this.turnTimer.unref();
+	}
+
+	private async handleTurnTimeout(timeoutSeconds: number): Promise<void> {
+		if (this.stopping || !this.rpc?.isAlive || (this.state !== "busy" && this.state !== "starting")) {
+			return;
+		}
+		this.turnTimedOutSeconds = timeoutSeconds;
+		this.pushTranscript({
+			kind: "notice",
+			level: "warning",
+			text: `Turn timed out after ${timeoutSeconds}s; aborting...`,
+		});
+		// Cancel pending blocking dialogs before abort so a tool awaiting UI input cannot stall cancellation.
+		this.clearPendingUiRequests({ sendCancel: true });
+		this.notifyChange();
+
+		// Force-kill the child process tree if it ignores RPC abort past the grace window.
+		const proc = this.rpc;
+		this.turnAbortGraceTimer = setTimeout(() => {
+			this.turnAbortGraceTimer = undefined;
+			if (this.stopping || this.rpc !== proc || !proc.isAlive) return;
+			if (this.state !== "busy" && this.state !== "starting") return;
+			this.error = `Timed out after ${timeoutSeconds}s (subagent did not respond to abort)`;
+			void proc.shutdown({ abortFirst: false, totalBudgetMs: 1200 });
+		}, this.turnTimeoutAbortGraceMs);
+		this.turnAbortGraceTimer.unref();
+
+		await this.abort({ clearQueueFirst: true });
 	}
 
 	attachRpc(rpc: RpcProcess): void {
@@ -492,6 +549,7 @@ export class SubagentRun {
 			}
 
 			case "agent_settled": {
+				this.clearTurnTimers();
 				this.state = "idle";
 				this.activeToolName = undefined;
 				this.activeActivity = undefined;
@@ -816,6 +874,7 @@ export class SubagentRun {
 	}
 
 	handleExit(code: number | null, signal: NodeJS.Signals | null): void {
+		this.clearTurnTimers();
 		this.activeToolName = undefined;
 		this.activeActivity = undefined;
 		this.clearPendingUiRequests();
@@ -1025,8 +1084,15 @@ export class SubagentRun {
 			followUp?: boolean;
 			notifyOnSettle?: boolean;
 			autoStop?: boolean;
+			timeoutSeconds?: number;
 		} = {},
 	): Promise<{ verb: string; handled: boolean; autoStopped?: boolean }> {
+		if (
+			options.timeoutSeconds !== undefined &&
+			(!Number.isInteger(options.timeoutSeconds) || options.timeoutSeconds <= 0)
+		) {
+			throw new Error("timeoutSeconds must be a positive integer");
+		}
 		this.touch();
 		if (this.state === "suspended") {
 			await this.ensureLaunched();
@@ -1043,8 +1109,10 @@ export class SubagentRun {
 		if (options.autoStop !== undefined) this.autoStopOnSettle = options.autoStop;
 
 		if (!wasBusy) {
+			this.clearTurnTimers();
 			this.state = "busy";
 			this.lastHandledOnly = false;
+			this.turnTimedOutSeconds = undefined;
 			this.lastAssistantMessage = undefined;
 			this.error = undefined;
 			this.notifyChange();
@@ -1103,6 +1171,12 @@ export class SubagentRun {
 			return { verb: "Handled by", handled: true };
 		}
 
+		// Arm/refresh the per-turn timeout only while the turn is still active (a fast mock or
+		// turn may already have settled before the prompt promise resumed).
+		if (options.timeoutSeconds !== undefined && this.state === "busy") {
+			this.armTurnTimeout(options.timeoutSeconds);
+		}
+
 		if (disposition === "queued") {
 			return { verb: options.followUp ? "Queued follow-up for" : "Steered", handled: false };
 		}
@@ -1153,18 +1227,28 @@ export class SubagentRun {
 		if (!msg && this.sessionFile) {
 			msg = readLatestAssistantFromFile(this.sessionFile);
 		}
-		if (!msg && this.turnParentMessages.length === 0) return undefined;
-		const broken = msg?.stopReason === "error" || msg?.stopReason === "aborted";
+		const timedOutSeconds = this.turnTimedOutSeconds;
+		if (timedOutSeconds === undefined && !msg && this.turnParentMessages.length === 0) return undefined;
+
 		const parts: string[] = [];
 		if (this.turnParentMessages.length > 0) {
 			parts.push(this.turnParentMessages.join("\n\n"));
 		}
 		if (msg) {
-			const assistantText = extractAssistantText(msg);
+			// On timeout abort, omit synthetic abort errorMessage and keep any partial assistant prose.
+			const assistantText = timedOutSeconds !== undefined ? extractAssistantTextOnly(msg.content) : extractAssistantText(msg);
 			if (assistantText && !parts.some((p) => p.trim() === assistantText.trim())) {
 				parts.push(assistantText);
 			}
 		}
+		if (timedOutSeconds !== undefined) {
+			const header = `${this.handle} timed out after ${timedOutSeconds}s (turn aborted)`;
+			return {
+				ok: false,
+				output: parts.length > 0 ? `${header}\n\n${parts.join("\n\n")}\n` : `${header}\n`,
+			};
+		}
+		const broken = msg?.stopReason === "error" || msg?.stopReason === "aborted";
 		return {
 			ok: !broken,
 			output: `${this.handle} finished\n\n${parts.join("\n\n") || "(no response text)"}\n`,
@@ -1195,8 +1279,8 @@ export class SubagentRun {
 		}
 	}
 
-	wait(timeoutSeconds = 600, signal?: AbortSignal): Promise<WaitResult> {
-		if (!Number.isInteger(timeoutSeconds) || timeoutSeconds <= 0) {
+	wait(timeoutSeconds?: number, signal?: AbortSignal): Promise<WaitResult> {
+		if (timeoutSeconds !== undefined && (!Number.isInteger(timeoutSeconds) || timeoutSeconds <= 0)) {
 			return Promise.reject(new Error("timeoutSeconds must be a positive integer"));
 		}
 		this.touch();
@@ -1220,14 +1304,17 @@ export class SubagentRun {
 				cleanup();
 				rejectWait(new Error("Subagent wait cancelled"));
 			};
-			const timer = setTimeout(() => {
-				cleanup();
-				rejectWait(new Error(`Timed out after ${timeoutSeconds}s waiting for ${this.handle}`));
-			}, timeoutSeconds * 1000);
-			timer.unref();
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			if (timeoutSeconds !== undefined) {
+				timer = setTimeout(() => {
+					cleanup();
+					rejectWait(new Error(`Timed out after ${timeoutSeconds}s waiting for ${this.handle}`));
+				}, timeoutSeconds * 1000);
+				timer.unref();
+			}
 
 			const cleanup = (): void => {
-				clearTimeout(timer);
+				if (timer) clearTimeout(timer);
 				signal?.removeEventListener("abort", onAbort);
 				this.waiters.delete(waiter);
 			};
@@ -1239,6 +1326,7 @@ export class SubagentRun {
 
 	async stopProcess(options: { abortFirst?: boolean; totalBudgetMs?: number } = {}): Promise<void> {
 		this.stopping = true;
+		this.clearTurnTimers();
 		this.notifyOnSettle = false;
 		this.autoStopOnSettle = false;
 		this.clearPendingUiRequests();
@@ -1256,6 +1344,7 @@ export class SubagentRun {
 export interface SpawnDependencies {
 	resolveLaunch?: (rpcArgs: readonly string[]) => LaunchSpec;
 	runsDir?: string;
+	turnTimeoutAbortGraceMs?: number;
 }
 
 interface SharedRegistryState {
@@ -1435,6 +1524,9 @@ export class SubagentRegistry {
 			launchArgs,
 		});
 		run.resolveLaunchOverride = deps.resolveLaunch;
+		if (deps.turnTimeoutAbortGraceMs !== undefined) {
+			run.turnTimeoutAbortGraceMs = deps.turnTimeoutAbortGraceMs;
+		}
 
 		const rpcArgs = this.buildRpcArgs(run);
 		const rpc = new RpcProcess({
@@ -1523,11 +1615,12 @@ export class SubagentRegistry {
 			}
 
 			sessionMap.set(handle, run);
-			const notifyMode = params.waitMode === "notify";
+			const isBackground = params.runMode === "background";
 			const promptOutcome = await run.prompt(initialMessage, {
 				images: prepared.images,
-				notifyOnSettle: notifyMode,
-				autoStop: notifyMode ? Boolean(params.autoStop) : false,
+				notifyOnSettle: isBackground,
+				autoStop: isBackground ? Boolean(params.autoStop) : false,
+				timeoutSeconds: params.timeoutSeconds,
 			});
 			this.notifySessionChange(context.sessionId);
 			return { run, handled: promptOutcome.handled, autoStopped: promptOutcome.autoStopped };

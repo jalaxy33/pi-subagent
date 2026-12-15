@@ -11,7 +11,7 @@ Each subagent runs in its own Pi process and context, can communicate back to th
 - **Safe, flexible prompt handling (`confirmMode`)** — Handles any child extension's blocking UI prompts (including permission gates) via `confirmOnParent` (inspect in `/subagent` or reject directly without accidental approvals), `console` (non-intrusive badge), or `alwaysReject`.
 - **Isolated peers with bidirectional messaging** — Separate OS processes and contexts with full normal Pi capabilities (no nested spawns), plus `message_parent` so subagents can report back asynchronously even under read-only tool allowlists.
 - **Clean lifecycle & traceable archives** — Survives `/reload`, lazily restores suspended runs on demand (zero idle processes on resume), auto-archives unused runs after `maxIdleTurns`, and keeps read-only logs on disk until the parent session is deleted (0 LLM context overhead).
-- **Low prompt overhead, zero global hotkeys** — Supports `direct` / `codemode` / `deferred` exposure, `block` / `notify` wait modes with 1-line collapsible result cards, and never registers global shortcuts.
+- **Low prompt overhead, zero global hotkeys** — Supports `direct` / `codemode` / `deferred` exposure, `background` / `foreground` run modes with 1-line collapsible result cards, and never registers global shortcuts.
 
 ## Install
 
@@ -31,7 +31,7 @@ Requires Pi and Node.js 22.19 or newer. Then run `/reload`.
 
 | Command | Action |
 |---|---|
-| `/subagent` | open the live subagent console (works while Pi is waiting on a subagent) |
+| `/subagent` | open the live subagent console (works while subagents run in background or during foreground waits) |
 | `/subagent <prompt>` | delegate a task to a subagent |
 
 ## Keys
@@ -50,13 +50,13 @@ Standard Pi editor and display shortcuts work as usual: `Enter` sends or steers,
 ## From the agent
 
 ```text
-subagent({ action: "spawn", prompt, name?, files?, provider?, model?, thinking?, cwd?, tools?, waitMode?, autoStop? })
+subagent({ action: "spawn", prompt, name?, files?, provider?, model?, thinking?, cwd?, tools?, autoStop?, timeoutSeconds? })
 subagent({ action: "list" })
 subagent({ action: "status", handle })
-subagent({ action: "wait", handle, timeoutSeconds? })
-subagent({ action: "send", handle, message, followUp?, waitMode? })
+subagent({ action: "wait", handle, timeoutSeconds? })   // foreground mode only
+subagent({ action: "send", handle, message, followUp?, timeoutSeconds? })
 subagent({ action: "rename", handle, name })
-subagent({ action: "stop", handle })            // or { action: "stop", all: true, idleOnly?: true }
+subagent({ action: "stop", handle })                    // or { action: "stop", all: true, idleOnly?: true }
 ```
 
 Managed subagents inherit your provider, model, thinking level, working directory, and default tools, cannot spawn nested subagents, and receive `message_parent({ message })` to message the parent session asynchronously.
@@ -73,7 +73,7 @@ Managed subagents inherit your provider, model, thinking level, working director
 ```json
 {
   "exposure": "direct",
-  "defaultWaitMode": "block",
+  "defaultRunMode": "background",
   "defaultTimeoutSeconds": 600,
   "maxIdleTurns": 2,
   "confirmMode": "confirmOnParent",
@@ -92,8 +92,8 @@ Managed subagents inherit your provider, model, thinking level, working director
 | Key | Default | Values |
 |---|---|---|
 | `exposure` | `"direct"` | `"direct"`, `"codemode"`, `"deferred"` |
-| `defaultWaitMode` | `"block"` | `"block"` (wait in call), `"notify"` (return handle, send summary card on completion) |
-| `defaultTimeoutSeconds` | `600` | positive integer (seconds) |
+| `defaultRunMode` | `"background"` | `"background"` (return handle, deliver summary card asynchronously on completion; `print`/`json` sessions always run foreground), `"foreground"` (wait in call) |
+| `defaultTimeoutSeconds` | `600` | positive integer (seconds); auto-aborts a subagent turn on expiry (both background and foreground) |
 | `maxIdleTurns` | `2` | non-negative integer (`0` disables auto-archiving) |
 | `confirmMode` | `"confirmOnParent"` | `"confirmOnParent"`, `"console"`, `"alwaysReject"` |
 | `keybindings` | table above | key string or `string[]` per action (`close` cannot be empty) |

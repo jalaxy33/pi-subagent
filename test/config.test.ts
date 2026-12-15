@@ -3,11 +3,13 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { createSubagentTool } from "../index.ts";
 import {
 	DEFAULT_CONSOLE_KEYBINDINGS,
 	normalizeKeyId,
 	readSubagentConfig,
 	reconcileActiveTools,
+	type SubagentConfig,
 } from "../src/config.ts";
 
 describe("exposure config, keybinding validation, and field-by-field merging", () => {
@@ -59,7 +61,7 @@ describe("exposure config, keybinding validation, and field-by-field merging", (
 
 			const defaults = readSubagentConfig(projectDir);
 			assert.equal(defaults.exposure, "direct");
-			assert.equal(defaults.defaultWaitMode, "block");
+			assert.equal(defaults.defaultRunMode, "background");
 			assert.equal(defaults.defaultTimeoutSeconds, 600);
 			assert.equal(defaults.maxIdleTurns, 2);
 			assert.equal(defaults.confirmMode, "confirmOnParent");
@@ -69,7 +71,7 @@ describe("exposure config, keybinding validation, and field-by-field merging", (
 				join(agentDir, "subagent.json"),
 				JSON.stringify({
 					exposure: "codemode",
-					defaultWaitMode: "notify",
+					defaultRunMode: "foreground",
 					defaultTimeoutSeconds: 300,
 					maxIdleTurns: 5,
 					confirmMode: "console",
@@ -80,10 +82,12 @@ describe("exposure config, keybinding validation, and field-by-field merging", (
 				}),
 			);
 
-			// Project overrides only abort to [] (disabled) and supplies invalid close: [] + invalid hyphenated nextTab + invalid numbers/confirmMode.
+			// Project overrides only abort to [] (disabled) and supplies invalid close: [] + invalid hyphenated nextTab + invalid numbers/modes + removed defaultWaitMode.
 			writeFileSync(
 				join(projectDir, ".pi", "subagent.json"),
 				JSON.stringify({
+					defaultRunMode: "invalid-run-mode",
+					defaultWaitMode: "notify",
 					defaultTimeoutSeconds: 0,
 					maxIdleTurns: -1,
 					confirmMode: "invalid-mode",
@@ -100,7 +104,8 @@ describe("exposure config, keybinding validation, and field-by-field merging", (
 			const merged = readSubagentConfig(projectDir);
 			assert.equal(merged.exposure, "direct");
 			assert.equal(merged.exposureSource, "env");
-			assert.equal(merged.defaultWaitMode, "notify");
+			assert.equal(merged.defaultRunMode, "foreground");
+			assert.equal(merged.runModeSource, "global");
 			assert.equal(merged.defaultTimeoutSeconds, 300);
 			assert.equal(merged.maxIdleTurns, 5);
 			assert.equal(merged.confirmMode, "console");
@@ -116,6 +121,59 @@ describe("exposure config, keybinding validation, and field-by-field merging", (
 			if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgent;
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("omits wait from background tool schema, keeps timeoutSeconds, and rejects runtime wait in background mode", async () => {
+		const baseConfig: SubagentConfig = {
+			exposure: "direct",
+			exposureSource: "default",
+			defaultRunMode: "background",
+			runModeSource: "default",
+			defaultTimeoutSeconds: 600,
+			timeoutSource: "default",
+			maxIdleTurns: 2,
+			maxIdleTurnsSource: "default",
+			confirmMode: "confirmOnParent",
+			confirmModeSource: "default",
+			keybindings: {
+				prevTab: [...DEFAULT_CONSOLE_KEYBINDINGS.prevTab],
+				nextTab: [...DEFAULT_CONSOLE_KEYBINDINGS.nextTab],
+				close: [...DEFAULT_CONSOLE_KEYBINDINGS.close],
+				abort: [...DEFAULT_CONSOLE_KEYBINDINGS.abort],
+				stop: [...DEFAULT_CONSOLE_KEYBINDINGS.stop],
+			},
+		};
+
+		const bgTool = createSubagentTool(baseConfig);
+		const bgActions = (bgTool.parameters.properties.action.anyOf as Array<{ const: string }>).map(
+			(entry) => entry.const,
+		);
+		assert.equal(bgActions.includes("wait"), false);
+		assert.ok("timeoutSeconds" in bgTool.parameters.properties);
+
+		const fgTool = createSubagentTool({ ...baseConfig, defaultRunMode: "foreground" });
+		const fgActions = (fgTool.parameters.properties.action.anyOf as Array<{ const: string }>).map(
+			(entry) => entry.const,
+		);
+		assert.equal(fgActions.includes("wait"), true);
+
+		const fakeCtx = (mode: "tui" | "print" | "json") =>
+			({
+				mode,
+				cwd: process.cwd(),
+				sessionManager: { getSessionId: () => "tool-guard-session", getSessionFile: () => undefined },
+			}) as never;
+
+		const tuiRes = await bgTool.execute("c1", { action: "wait", handle: "abc123" } as never, undefined, undefined, fakeCtx("tui"));
+		assert.equal(tuiRes.isError, true);
+		assert.match(tuiRes.content[0]?.type === "text" ? tuiRes.content[0].text : "", /wait is unavailable in background mode/);
+
+		// One-shot print/json modes force foreground, so wait passes the mode gate (failing only on unknown handle).
+		for (const mode of ["print", "json"] as const) {
+			const res = await bgTool.execute("c2", { action: "wait", handle: "abc123" } as never, undefined, undefined, fakeCtx(mode));
+			assert.equal(res.isError, true);
+			assert.match(res.content[0]?.type === "text" ? res.content[0].text : "", /Unknown subagent/);
 		}
 	});
 });

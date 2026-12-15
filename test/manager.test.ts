@@ -40,6 +40,7 @@ const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 let buf = "";
 let uiResolvers = new Map();
 let isStreaming = false;
+let ignoreAbort = false;
 let steeringQueue = [];
 let followUpQueue = [];
 
@@ -117,6 +118,7 @@ function handleCommand(cmd) {
     return;
   }
   if (cmd.type === "abort") {
+    if (ignoreAbort) return;
     isStreaming = false;
     write({ id: cmd.id, type: "response", command: "abort", success: true });
     write({ type: "agent_settled", aborted: true });
@@ -177,6 +179,11 @@ function handleCommand(cmd) {
       return;
     }
 
+    if (cmd.message === "IGNORE_ABORT_TEST") {
+      ignoreAbort = true;
+      return;
+    }
+
     finishTurn("echo:" + cmd.message, cmd.message);
   }
 }
@@ -209,7 +216,7 @@ function makeBridge(mode: SessionUiBridge["mode"], extra: Partial<SessionUiBridg
 	};
 }
 
-describe("SubagentRegistry protocol, waitMode, autoStop, and lifecycle invariants", () => {
+describe("SubagentRegistry protocol, runMode, autoStop, and lifecycle invariants", () => {
 	it("handles disposition='handled' with autoStop, keeps --no-session off disk, and validates explicit model overrides against get_available_models", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-subagent-mgr-"));
 		const runsDir = join(root, "runs");
@@ -228,7 +235,7 @@ describe("SubagentRegistry protocol, waitMode, autoStop, and lifecycle invariant
 		try {
 			// Ephemeral parent + disposition="handled" + autoStop reclaims immediately with zero disk writes.
 			const spawned = await registry.spawn(
-				{ name: "cmd", prompt: "/handled-cmd", waitMode: "notify", autoStop: true },
+				{ name: "cmd", prompt: "/handled-cmd", runMode: "background", autoStop: true },
 				parent,
 				{ resolveLaunch, runsDir },
 			);
@@ -275,9 +282,9 @@ describe("SubagentRegistry protocol, waitMode, autoStop, and lifecycle invariant
 		);
 
 		try {
-			// Spawn with waitMode="notify" + autoStop=true while delivery gate is blocked (e.g. compaction/reload).
+			// Spawn with runMode="background" + autoStop=true while delivery gate is blocked (e.g. compaction/reload).
 			await registry.spawn(
-				{ name: "bg", prompt: "SLOW_NOTIFY_TEST", waitMode: "notify", autoStop: true },
+				{ name: "bg", prompt: "SLOW_NOTIFY_TEST", runMode: "background", autoStop: true },
 				parent,
 				{ resolveLaunch, runsDir },
 			);
@@ -528,8 +535,8 @@ describe("SubagentRegistry protocol, waitMode, autoStop, and lifecycle invariant
 		);
 
 		try {
-			// Child emits 5 parent messages in one turn with notify armed -> capped at 3 and no 4th duplicate settle notify.
-			await registry.spawn({ name: "talker", prompt: "MESSAGE_PARENT_TEST", waitMode: "notify" }, parent, {
+			// Child emits 5 parent messages in one turn with background notify armed -> capped at 3 and no 4th duplicate settle notify.
+			await registry.spawn({ name: "talker", prompt: "MESSAGE_PARENT_TEST", runMode: "background" }, parent, {
 				resolveLaunch,
 				runsDir,
 			});
@@ -557,6 +564,90 @@ describe("SubagentRegistry protocol, waitMode, autoStop, and lifecycle invariant
 			assert.equal(resolveChildToolsArg("read,grep", { parentMode: "print" }), "read,grep");
 			assert.equal(resolveChildToolsArg("read,grep", { parentMode: "tui", noExtensions: true }), "read,grep");
 			assert.equal(resolveChildToolsArg("+codemode,-write", { parentMode: "tui" }), "+codemode,-write");
+		} finally {
+			await registry.onSessionShutdown(parent.sessionId, "quit");
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("auto-aborts turns on timeoutSeconds in background and foreground, cancels pending UI, and force-kills wedged children", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-subagent-timeout-"));
+		const runsDir = join(root, "runs");
+		const registry = new SubagentRegistry();
+		const resolveLaunch = createFakeLaunch(root);
+		const parent: ParentSessionContext = {
+			sessionId: "timeout-parent",
+			sessionFile: undefined,
+			provider: "mock",
+			model: "mock-1",
+			cwd: root,
+		};
+		const delivered: CompletionNotification[] = [];
+		const removedUiIds: string[] = [];
+		registry.attachBridge(
+			parent.sessionId,
+			makeBridge("tui", {
+				confirmMode: "console",
+				canDeliverNotification: () => true,
+				deliverNotification: (n) => delivered.push(n),
+				onBlockingUiRequestRemoved: (_run, id) => removedUiIds.push(id),
+			}),
+		);
+
+		try {
+			// Run all 4 timeout failure modes concurrently so the 1s timers overlap.
+			const [bgSpawn, fgSpawn, uiSpawn, wedgedSpawn] = await Promise.all([
+				registry.spawn(
+					{ name: "bg-slow", prompt: "HOLD_FOR_ABORT", runMode: "background", autoStop: true, timeoutSeconds: 1 },
+					parent,
+					{ resolveLaunch, runsDir },
+				),
+				registry.spawn(
+					{ name: "fg-slow", prompt: "HOLD_FOR_ABORT", runMode: "foreground", timeoutSeconds: 1 },
+					parent,
+					{ resolveLaunch, runsDir },
+				),
+				registry.spawn(
+					{ name: "ui-stuck", prompt: "PARALLEL_UI_TEST", runMode: "background", timeoutSeconds: 1 },
+					parent,
+					{ resolveLaunch, runsDir },
+				),
+				registry.spawn(
+					{ name: "wedged", prompt: "IGNORE_ABORT_TEST", runMode: "background", timeoutSeconds: 1 },
+					parent,
+					{ resolveLaunch, runsDir, turnTimeoutAbortGraceMs: 120 },
+				),
+			]);
+
+			const fgResult = await fgSpawn.run.wait();
+			assert.equal(fgResult.ok, false);
+			assert.match(fgResult.output, /timed out after 1s \(turn aborted\)/);
+			assert.equal(fgSpawn.run.state, "idle");
+
+			// Allow background autoStop, UI cancellation, and wedged grace kill to finish.
+			await new Promise((r) => setTimeout(r, 450));
+
+			const bgNote = delivered.find((n) => n.handle === bgSpawn.run.handle);
+			assert.ok(bgNote);
+			assert.equal(bgNote.ok, false);
+			assert.equal(bgNote.autoStopped, true);
+			assert.match(bgNote.content, /timed out after 1s \(turn aborted\)/);
+			assert.equal(registry.list(parent.sessionId).some((r) => r.handle === bgSpawn.run.handle), false);
+
+			assert.ok(removedUiIds.includes("ui-1"));
+			assert.equal(uiSpawn.run.pendingUiRequests.length, 0);
+			assert.equal(uiSpawn.run.state, "idle");
+			const uiNote = delivered.find((n) => n.handle === uiSpawn.run.handle);
+			assert.ok(uiNote);
+			assert.equal(uiNote.ok, false);
+			assert.match(uiNote.content, /timed out after 1s/);
+
+			assert.equal(wedgedSpawn.run.state, "error");
+			assert.equal(wedgedSpawn.run.rpc, undefined);
+			const wedgedNote = delivered.find((n) => n.handle === wedgedSpawn.run.handle);
+			assert.ok(wedgedNote);
+			assert.equal(wedgedNote.ok, false);
+			assert.match(wedgedNote.content, /did not respond to abort/);
 		} finally {
 			await registry.onSessionShutdown(parent.sessionId, "quit");
 			rmSync(root, { recursive: true, force: true });

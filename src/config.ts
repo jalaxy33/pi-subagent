@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export type SubagentExposure = "direct" | "codemode" | "deferred";
-export type WaitMode = "block" | "notify";
+export type RunMode = "background" | "foreground";
 export type ConfirmMode = "confirmOnParent" | "console" | "alwaysReject";
 export type ConsoleKeybindingAction = "prevTab" | "nextTab" | "close" | "abort" | "stop";
 export type ConsoleKeybindings = Record<ConsoleKeybindingAction, string[]>;
@@ -12,8 +12,8 @@ export interface SubagentConfig {
 	exposure: SubagentExposure;
 	exposureSource: "env" | "project" | "global" | "default";
 	exposurePath?: string;
-	defaultWaitMode: WaitMode;
-	waitModeSource: "project" | "global" | "default";
+	defaultRunMode: RunMode;
+	runModeSource: "project" | "global" | "default";
 	defaultTimeoutSeconds: number;
 	timeoutSource: "project" | "global" | "default";
 	maxIdleTurns: number;
@@ -99,8 +99,8 @@ function parseExposure(value: unknown): SubagentExposure | undefined {
 	return value === "direct" || value === "codemode" || value === "deferred" ? value : undefined;
 }
 
-function parseWaitMode(value: unknown): WaitMode | undefined {
-	return value === "block" || value === "notify" ? value : undefined;
+function parseRunMode(value: unknown): RunMode | undefined {
+	return value === "background" || value === "foreground" ? value : undefined;
 }
 
 function parseConfirmMode(value: unknown): ConfirmMode | undefined {
@@ -223,7 +223,7 @@ function parseKeybindingEntry(
 
 interface ParsedConfigFile {
 	exposure?: SubagentExposure;
-	defaultWaitMode?: WaitMode;
+	defaultRunMode?: RunMode;
 	defaultTimeoutSeconds?: number;
 	maxIdleTurns?: number;
 	confirmMode?: ConfirmMode;
@@ -253,10 +253,14 @@ function readConfigFile(path: string): ParsedConfigFile | undefined {
 		else warnOnce(`${path}: "exposure" must be "direct", "codemode", or "deferred"; ignoring it`);
 	}
 
+	if (obj.defaultRunMode !== undefined) {
+		const mode = parseRunMode(obj.defaultRunMode);
+		if (mode) result.defaultRunMode = mode;
+		else warnOnce(`${path}: "defaultRunMode" must be "background" or "foreground"; ignoring it`);
+	}
+
 	if (obj.defaultWaitMode !== undefined) {
-		const mode = parseWaitMode(obj.defaultWaitMode);
-		if (mode) result.defaultWaitMode = mode;
-		else warnOnce(`${path}: "defaultWaitMode" must be "block" or "notify"; ignoring it`);
+		warnOnce(`${path}: "defaultWaitMode" was renamed to "defaultRunMode" ("background" | "foreground"); ignoring it`);
 	}
 
 	if (obj.defaultTimeoutSeconds !== undefined) {
@@ -299,7 +303,7 @@ function readConfigFile(path: string): ParsedConfigFile | undefined {
 /**
  * Merge config field-by-field: defaults <- global <- project.
  * PI_SUBAGENT_EXPOSURE overrides only `exposure` without skipping global/project
- * files for `defaultWaitMode` and `keybindings`.
+ * files for `defaultRunMode` and `keybindings`.
  */
 export function readSubagentConfig(cwd = process.cwd()): SubagentConfig {
 	const paths = subagentConfigPaths(cwd);
@@ -334,15 +338,15 @@ export function readSubagentConfig(cwd = process.cwd()): SubagentConfig {
 		}
 	}
 
-	let defaultWaitMode: WaitMode = "block";
-	let waitModeSource: SubagentConfig["waitModeSource"] = "default";
-	if (globalCfg?.defaultWaitMode) {
-		defaultWaitMode = globalCfg.defaultWaitMode;
-		waitModeSource = "global";
+	let defaultRunMode: RunMode = "background";
+	let runModeSource: SubagentConfig["runModeSource"] = "default";
+	if (globalCfg?.defaultRunMode) {
+		defaultRunMode = globalCfg.defaultRunMode;
+		runModeSource = "global";
 	}
-	if (projectCfg?.defaultWaitMode) {
-		defaultWaitMode = projectCfg.defaultWaitMode;
-		waitModeSource = "project";
+	if (projectCfg?.defaultRunMode) {
+		defaultRunMode = projectCfg.defaultRunMode;
+		runModeSource = "project";
 	}
 
 	let defaultTimeoutSeconds = DEFAULT_TIMEOUT_SECONDS;
@@ -399,8 +403,8 @@ export function readSubagentConfig(cwd = process.cwd()): SubagentConfig {
 		exposure,
 		exposureSource,
 		exposurePath,
-		defaultWaitMode,
-		waitModeSource,
+		defaultRunMode,
+		runModeSource,
 		defaultTimeoutSeconds,
 		timeoutSource,
 		maxIdleTurns,
@@ -419,7 +423,7 @@ export function describeSubagentConfig(config: SubagentConfig, cwd = process.cwd
 	).join("  ");
 	return [
 		`exposure:              ${config.exposure} [${expOrigin}]`,
-		`defaultWaitMode:       ${config.defaultWaitMode} [${config.waitModeSource}]`,
+		`defaultRunMode:        ${config.defaultRunMode} [${config.runModeSource}]`,
 		`defaultTimeoutSeconds: ${config.defaultTimeoutSeconds} [${config.timeoutSource}]`,
 		`maxIdleTurns:          ${config.maxIdleTurns === 0 ? "disabled" : config.maxIdleTurns} [${config.maxIdleTurnsSource}]`,
 		`confirmMode:           ${config.confirmMode} [${config.confirmModeSource}]`,
